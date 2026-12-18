@@ -1,0 +1,30 @@
+# Deployment bundle for Vercel: prebuilt client + Serverless Functions.
+# Everything Muse-internal stays out of the upload. In particular the
+# artifact database and blobs must not ship. (The root package.json may
+# ship: vercel.json's installCommand installs only api/ dependencies, so
+# its Muse-only file: dependencies are never installed on Vercel.)
+app.db
+app.db-shm
+app.db-wal
+blobs
+audits
+node_modules
+.space-build
+.space-build-cvm
+.bun-cache
+bun.lock
+bunfig.toml
+space.json
+icon.webp
+AGENTS.md
+DATA-PLAN.md
+drizzle
+client/src
+client/build.mjs
+client/index.html
+client/tsconfig.json
+client/dist-cvm
+server/src/actions.ts
+server/src/schema.ts
+server/dist
+tsconfig.base.json
