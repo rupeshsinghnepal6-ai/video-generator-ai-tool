@@ -5,10 +5,15 @@
 // The client is unchanged: it POSTs { action, args } to ./actions, which
 // vercel.json rewrites to this function (/api/actions), and expects
 // { data } on success or { error: "readable message" } on failure.
-// Google sign-in verification and credit pricing are imported from
-// server/src/shared.ts so both runtimes behave identically:
-// Google-only sign-in, exactly 1,000 free credits once per Google
-// account, generation priced at 8 credits per second.
+//
+// IMPORTANT: this file is fully self-contained — it has NO local imports.
+// Vercel's builder compiles only the endpoint files in api/ and does not
+// bundle local .ts helper modules, so any "./_shared" / "./_db" /
+// "./_preview" import fails at runtime with "Cannot find module". The
+// shared helpers, Postgres access and preview-frame stub that used to
+// live in api/_shared.ts, api/_db.ts and api/_preview.ts are inlined
+// below. Keep them in sync with server/src/shared.ts (credit pricing and
+// Google sign-in) and db/postgres.sql (the Postgres DDL).
 //
 // Environment variables (set in the Vercel project, never in code):
 // - DATABASE_URL     Postgres connection string (required on Vercel).
@@ -18,16 +23,415 @@
 // See DEPLOY-VERCEL.md for the full checklist.
 
 import { z } from "zod";
-import type { PoolClient } from "pg";
-import {
-  CREDITS_PER_SECOND,
-  FREE_CREDITS,
-  GOOGLE_CLIENT_ID_RE,
-  hashSecret,
-  verifyGoogleIdToken,
-} from "./_shared";
-import { isDatabaseConfigured, query, withTransaction } from "./_db";
-import { GenerationNotConnectedError, generatePreviewFrame, isGenerationConnected } from "./_preview";
+import { Pool, type PoolClient, type QueryResultRow } from "pg";
+
+// ---------- Inlined from api/_shared.ts (deleted) ----------
+// Vercel's builder compiles only the endpoint files in api/ and does
+// not bundle local .ts helper modules, so the shared helpers live in
+// this file. Keep them in sync with server/src/shared.ts: the two
+// runtimes must never drift on credit pricing or Google sign-in.
+//
+// Shared logic for both runtimes of this site:
+//
+// - In Muse, `server/src/actions.ts` runs these helpers against the
+//   artifact's built-in database (ctx.db, SQLite) — that remains the
+//   fallback and keeps working exactly as before.
+// - On Vercel, this function runs them against Postgres via the
+//   DATABASE_URL environment variable.
+//
+// Keep this section free of Muse SDK and database imports: only
+// web-standard APIs (fetch, crypto.subtle, atob, TextEncoder) so it
+// runs unchanged in both places. Credit pricing and Google sign-in
+// verification live here so the two runtimes can never drift apart on
+// money or auth.
+
+// Credit pricing, from the Muse Video 2 API cost discussed with the owner:
+// $0.08 per second of video, 1 credit = $0.01, so 8 credits per second.
+// Every new account gets exactly 1,000 free credits, once per Google
+// account. Sign-in is Google only — no email/password form, no
+// verification code — because a Google account is already verified by
+// Google, which is also what stops one person farming free credits with
+// throwaway addresses.
+const CREDITS_PER_SECOND = 8;
+const FREE_CREDITS = 1000;
+
+const GOOGLE_CLIENT_ID_RE = /^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/;
+const GOOGLE_ISSUERS = new Set(["accounts.google.com", "https://accounts.google.com"]);
+
+async function hashSecret(salt: string, secret: string): Promise<string> {
+  const data = new TextEncoder().encode(`${salt}:${secret}`);
+  const digest = await crypto.subtle.digest("SHA-256", data);
+  return Array.from(new Uint8Array(digest)).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function orientationFor(aspect: string): "landscape" | "portrait" | "square" {
+  if (aspect === "9:16") return "portrait";
+  if (aspect === "1:1") return "square";
+  return "landscape";
+}
+
+function nameFromEmail(email: string): string {
+  const local = email.split("@")[0] ?? "";
+  const cleaned = local.replace(/[._+-]+/g, " ").trim().slice(0, 80);
+  return cleaned || "Creator";
+}
+
+type GoogleProfile = { sub: string; email: string; name: string; pictureUrl: string | null };
+
+function base64UrlToBytes(value: string): Uint8Array {
+  const padded = value.replace(/-/g, "+").replace(/_/g, "/").padEnd(Math.ceil(value.length / 4) * 4, "=");
+  return Uint8Array.from(atob(padded), (c) => c.charCodeAt(0));
+}
+
+function decodeJwtPart(value: string): Record<string, unknown> {
+  const parsed: unknown = JSON.parse(new TextDecoder().decode(base64UrlToBytes(value)));
+  if (typeof parsed !== "object" || parsed === null) throw new Error("bad token");
+  return parsed as Record<string, unknown>;
+}
+
+function checkClaims(claims: Record<string, unknown>, clientId: string): GoogleProfile {
+  const iss = typeof claims.iss === "string" ? claims.iss : "";
+  const aud = typeof claims.aud === "string" ? claims.aud : "";
+  const exp = typeof claims.exp === "number" ? claims.exp : Number(claims.exp ?? 0);
+  const sub = typeof claims.sub === "string" ? claims.sub : "";
+  const email = typeof claims.email === "string" ? claims.email.trim().toLowerCase() : "";
+  const emailVerified = claims.email_verified === true || claims.email_verified === "true";
+  if (!GOOGLE_ISSUERS.has(iss)) throw new Error("That sign-in token was not issued by Google.");
+  if (aud !== clientId) throw new Error("That Google sign-in was for a different website. Please try again.");
+  if (!Number.isFinite(exp) || exp * 1000 < Date.now()) throw new Error("That Google sign-in expired. Please tap Continue with Google again.");
+  if (!sub || !email) throw new Error("Google did not share an email address for this account.");
+  if (!emailVerified) throw new Error("This Google account's email is not verified by Google yet, so it can't claim free credits.");
+  const name = typeof claims.name === "string" && claims.name.trim() ? claims.name.trim().slice(0, 80) : nameFromEmail(email);
+  const pictureUrl = typeof claims.picture === "string" && claims.picture.startsWith("https://") ? claims.picture : null;
+  return { sub, email, name, pictureUrl };
+}
+
+// Verifies a Google ID token (the credential the "Continue with Google"
+// button returns). Primary path: check the RS256 signature against
+// Google's published keys (JWKS). Fallback, if that host is unreachable
+// from this server: Google's tokeninfo endpoint, which validates the
+// signature and expiry itself. Either way the audience, issuer, expiry and
+// verified-email claims are checked here before any account is touched —
+// a client-supplied email is never trusted on its own.
+async function verifyGoogleIdToken(credential: string, clientId: string): Promise<GoogleProfile> {
+  const parts = credential.split(".");
+  const [headerPart, payloadPart, signaturePart] = parts;
+  if (parts.length !== 3 || !headerPart || !payloadPart || !signaturePart) {
+    throw new Error("Google sign-in failed. Please tap Continue with Google again.");
+  }
+  let header: Record<string, unknown>;
+  let claims: Record<string, unknown>;
+  try {
+    header = decodeJwtPart(headerPart);
+    claims = decodeJwtPart(payloadPart);
+  } catch {
+    throw new Error("Google sign-in failed. Please tap Continue with Google again.");
+  }
+  if (header.alg !== "RS256" || typeof header.kid !== "string") {
+    throw new Error("Google sign-in failed. Please tap Continue with Google again.");
+  }
+  const profile = checkClaims(claims, clientId);
+
+  let signatureChecked = false;
+  try {
+    const jwksRes = await fetch("https://www.googleapis.com/oauth2/v3/certs", {
+      signal: AbortSignal.timeout(8000),
+    });
+    if (jwksRes.ok) {
+      const jwks = (await jwksRes.json()) as { keys?: Record<string, unknown>[] };
+      const jwk = (jwks.keys ?? []).find((k) => k.kid === header.kid);
+      if (!jwk) throw new Error("unknown signing key");
+      const key = await crypto.subtle.importKey(
+        "jwk",
+        jwk as never,
+        { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+        false,
+        ["verify"],
+      );
+      const valid = await crypto.subtle.verify(
+        "RSASSA-PKCS1-v1_5",
+        key,
+        base64UrlToBytes(signaturePart).buffer as ArrayBuffer,
+        new TextEncoder().encode(`${headerPart}.${payloadPart}`).buffer as ArrayBuffer,
+      );
+      if (!valid) throw new Error("Google sign-in could not be verified. Please try again.");
+      signatureChecked = true;
+    }
+  } catch (e) {
+    if (e instanceof Error && e.message.includes("could not be verified")) throw e;
+    signatureChecked = false;
+  }
+  if (!signatureChecked) {
+    const infoRes = await fetch("https://oauth2.googleapis.com/tokeninfo", {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ id_token: credential }).toString(),
+      signal: AbortSignal.timeout(8000),
+    }).catch(() => null);
+    if (!infoRes || !infoRes.ok) {
+      throw new Error("Could not reach Google to verify the sign-in. Check your connection and try again.");
+    }
+    const info = (await infoRes.json()) as Record<string, unknown>;
+    const verified = checkClaims(info, clientId);
+    if (verified.sub !== profile.sub || verified.email !== profile.email) {
+      throw new Error("Google sign-in could not be verified. Please try again.");
+    }
+  }
+  return profile;
+}
+
+// ---------- Inlined from api/_db.ts (deleted) ----------
+// Postgres access for the Vercel deployment. (Same no-local-imports
+// constraint as above: this lives here instead of a helper module.)
+//
+// The site has two runtimes sharing one codebase:
+// - Muse (fallback, unchanged): server/src/actions.ts on ctx.db (SQLite).
+// - Vercel: this Serverless Function on Postgres, connected through
+//   the DATABASE_URL environment variable.
+//
+// Set DATABASE_URL in the Vercel project (Settings -> Environment
+// Variables) to a Postgres connection string — a free Neon or Supabase
+// database both work. Prefer the pooled connection string the provider
+// gives you (Neon "-pooler" host, Supabase transaction pooler on port
+// 6543): serverless functions open many short-lived instances, and the
+// pooler is what keeps that from exhausting database connections.
+//
+// Tables are created automatically on first use (CREATE TABLE IF NOT
+// EXISTS, see db/postgres.sql for the same DDL to run by hand), so a fresh
+// empty database needs no manual migration step.
+
+let pool: Pool | null = null;
+let migrated: Promise<void> | null = null;
+
+function isDatabaseConfigured(): boolean {
+  return typeof process.env.DATABASE_URL === "string" && process.env.DATABASE_URL.trim().length > 0;
+}
+
+function getPool(): Pool {
+  if (pool) return pool;
+  const raw = process.env.DATABASE_URL?.trim();
+  if (!raw) {
+    throw new Error(
+      "The database is not connected on this deployment yet (DATABASE_URL is not set in Vercel). " +
+        "Add a Postgres DATABASE_URL environment variable and redeploy.",
+    );
+  }
+  // Hosted Postgres (Neon, Supabase, ...) requires TLS. Recent pg versions
+  // treat sslmode=require in the URL as full certificate verification,
+  // which fails against some provider pooler certificates (Supabase's
+  // pooler uses its own CA), so strip sslmode from the URL and configure
+  // TLS explicitly, following libpq semantics:
+  // - sslmode=verify-full / verify-ca in DATABASE_URL: verify the
+  //   provider certificate (works with Neon; recommended there).
+  // - sslmode=require / prefer / absent on a remote host: encrypted,
+  //   provider cert accepted (the only option Supabase's pooler allows
+  //   without pinning its CA certificate).
+  // Local databases (localhost) usually have no TLS at all.
+  let connectionString = raw;
+  let ssl: { rejectUnauthorized: boolean } | undefined = { rejectUnauthorized: false };
+  try {
+    const url = new URL(raw);
+    const sslmode = url.searchParams.get("sslmode") ?? "";
+    url.searchParams.delete("sslmode");
+    connectionString = url.toString();
+    if (sslmode === "disable") {
+      ssl = undefined;
+    } else if (sslmode === "verify-full" || sslmode === "verify-ca") {
+      ssl = { rejectUnauthorized: true };
+    } else if (sslmode === "require" || sslmode === "prefer" || sslmode === "allow") {
+      ssl = { rejectUnauthorized: false };
+    } else if (["localhost", "127.0.0.1", "::1"].includes(url.hostname)) {
+      // No explicit mode and a local database: plain connection.
+      ssl = undefined;
+    }
+  } catch {
+    // Not a parseable URL: hand it to pg as-is and let it report the error.
+  }
+  pool = new Pool({
+    connectionString,
+    ssl,
+    // Small pool per function instance; the provider pooler does the rest.
+    max: 3,
+    idleTimeoutMillis: 10_000,
+    connectionTimeoutMillis: 10_000,
+  });
+  return pool;
+}
+
+// Same tables as the Muse SQLite schema (server/src/schema.ts), in
+// Postgres types, plus job_media: on Vercel there is no ctx.blobs, so
+// preview/reference image bytes live in Postgres and are served by
+// api/media.ts under an unguessable key (the capability-URL equivalent of
+// a blob URL). Keep this DDL in sync with db/postgres.sql.
+const POSTGRES_DDL = `
+CREATE TABLE IF NOT EXISTS accounts (
+  id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  name TEXT NOT NULL,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  salt TEXT NOT NULL,
+  email_verified BOOLEAN NOT NULL DEFAULT FALSE,
+  google_sub TEXT UNIQUE,
+  picture_url TEXT,
+  free_credits INTEGER NOT NULL DEFAULT 0,
+  paid_credits INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS app_settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS ledger (
+  id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  kind TEXT NOT NULL CHECK (kind IN ('free_grant', 'spend', 'refund', 'test_purchase')),
+  credits INTEGER NOT NULL,
+  note TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS jobs (
+  id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  kind TEXT NOT NULL CHECK (kind IN ('clip', 'long')),
+  prompt TEXT NOT NULL,
+  duration_sec INTEGER NOT NULL,
+  language TEXT NOT NULL,
+  aspect TEXT NOT NULL,
+  style TEXT NOT NULL,
+  cost_credits INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('preview_ready', 'failed_refunded')),
+  preview_blob_key TEXT,
+  preview_url TEXT,
+  reference_blob_key TEXT,
+  reference_url TEXT,
+  scenes TEXT,
+  error TEXT,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS sessions (
+  token TEXT PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS job_media (
+  key TEXT PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
+  kind TEXT NOT NULL CHECK (kind IN ('preview', 'reference')),
+  content_type TEXT NOT NULL,
+  data BYTEA NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS jobs_account_id_idx ON jobs (account_id, id DESC);
+CREATE INDEX IF NOT EXISTS ledger_account_id_idx ON ledger (account_id, id);
+`;
+
+async function runMigration(): Promise<void> {
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    // Serialize concurrent cold starts so two instances cannot race the
+    // CREATE TABLE statements. Transaction-scoped, so it also works
+    // through transaction-mode poolers (Supabase port 6543).
+    await client.query("SELECT pg_advisory_xact_lock(727271)");
+    await client.query(POSTGRES_DDL);
+    await client.query("COMMIT");
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+async function ensureMigrated(): Promise<void> {
+  if (!migrated) {
+    migrated = runMigration().catch((e: unknown) => {
+      // Let the next request retry instead of caching the failure for the
+      // life of this function instance.
+      migrated = null;
+      throw e;
+    });
+  }
+  await migrated;
+}
+
+async function query<T extends QueryResultRow = QueryResultRow>(
+  text: string,
+  params: unknown[] = [],
+): Promise<T[]> {
+  await ensureMigrated();
+  const result = await getPool().query<T>(text, params as never[]);
+  return result.rows;
+}
+
+async function withTransaction<T>(
+  fn: (client: PoolClient) => Promise<T>,
+): Promise<T> {
+  await ensureMigrated();
+  const client = await getPool().connect();
+  try {
+    await client.query("BEGIN");
+    const value = await fn(client);
+    await client.query("COMMIT");
+    return value;
+  } catch (e) {
+    await client.query("ROLLBACK").catch(() => {});
+    throw e;
+  } finally {
+    client.release();
+  }
+}
+
+// ---------- Inlined from api/_preview.ts (deleted) ----------
+// Preview-frame generation on Vercel.
+//
+// In Muse, generateClip produces a real AI preview frame with
+// ctx.tool.generate_media and marks the clip as queued for the Muse
+// Video 2 engine. That media tool is a Muse platform capability and does
+// not exist in a Vercel Serverless Function, and the Muse Video 2 API
+// (api.meta.ai, muse-video-2.0) has not passed a live test yet — its
+// first test call never reached Meta (network-blocked from the build VM
+// on 2026-12-17), and a render takes minutes, longer than a free-tier
+// function may run, so it needs an async job flow rather than one
+// synchronous call.
+//
+// Until the engine is connected on the live hosting, this throws a clear
+// "not connected yet" error and generateClip charges no credits. That is
+// deliberate: the site never fakes a finished video or a preview frame,
+// and never keeps credits for a generation that did not happen.
+//
+// To connect the real engine later, implement generatePreviewFrame (or
+// replace it with an async Muse Video 2 job + status polling) using the
+// META_MODEL_API_KEY environment variable set in Vercel — never a key in
+// code. The credit deduction/refund flow in api/actions.ts already wraps
+// this call exactly like the Muse runtime does.
+
+class GenerationNotConnectedError extends Error {
+  constructor() {
+    super(
+      "Video generation is not connected on this deployment yet, so no credits were charged. " +
+        "Sign-in, credits and your library work — generation switches on once the video engine key is set up on the live site.",
+    );
+    this.name = "GenerationNotConnectedError";
+  }
+}
+
+/** False until a real generation engine is wired up above. generateClip
+ * checks this before touching credits, so users get a clear message
+ * instead of a deduction followed by an automatic refund. */
+function isGenerationConnected(): boolean {
+  return false;
+}
+
+type PreviewFrame = { bytes: Uint8Array; contentType: string };
+
+async function generatePreviewFrame(_args: {
+  prompt: string;
+  style: string;
+  aspect: string;
+}): Promise<PreviewFrame> {
+  throw new GenerationNotConnectedError();
+}
 
 const GOOGLE_CLIENT_ID_KEY = "google_client_id";
 
@@ -307,7 +711,8 @@ async function generateClip(args: Args<"generateClip">) {
     );
   }
   // No engine connected yet: say so before touching credits, rather than
-  // deducting and refunding on every attempt. See api/_preview.ts.
+  // deducting and refunding on every attempt. See the inlined preview
+  // section above.
   if (!isGenerationConnected()) {
     throw new GenerationNotConnectedError();
   }
