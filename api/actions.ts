@@ -25,7 +25,7 @@ import {
   GOOGLE_CLIENT_ID_RE,
   hashSecret,
   verifyGoogleIdToken,
-} from "../server/src/shared";
+} from "./_shared";
 import { isDatabaseConfigured, query, withTransaction } from "./_db";
 import { GenerationNotConnectedError, generatePreviewFrame, isGenerationConnected } from "./_preview";
 
