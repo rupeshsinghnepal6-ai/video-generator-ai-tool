@@ -131,6 +131,13 @@ CREATE TABLE IF NOT EXISTS jobs (
   reference_url TEXT,
   scenes TEXT,
   error TEXT,
+  meta_video_id TEXT,
+  meta_status TEXT,
+  video_url TEXT,
+  video_blob_key TEXT,
+  progress INTEGER,
+  deducted_free INTEGER NOT NULL DEFAULT 0,
+  deducted_paid INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -142,6 +149,13 @@ CREATE TABLE IF NOT EXISTS job_media (
   key TEXT PRIMARY KEY,
   account_id INTEGER NOT NULL REFERENCES accounts(id),
   kind TEXT NOT NULL CHECK (kind IN ('preview', 'reference')),
+  content_type TEXT NOT NULL,
+  data BYTEA NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS job_videos (
+  key TEXT PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
   content_type TEXT NOT NULL,
   data BYTEA NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -159,6 +173,17 @@ async function runMigration(): Promise<void> {
     // through transaction-mode poolers (Supabase port 6543).
     await client.query("SELECT pg_advisory_xact_lock(727271)");
     await client.query(POSTGRES_DDL);
+    // Same migration as api/actions.ts (kept in sync): the jobs columns
+    // the async engine flow needs. Idempotent on a fresh database.
+    await client.query(`
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS meta_video_id TEXT;
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS meta_status TEXT;
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS video_url TEXT;
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS video_blob_key TEXT;
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS progress INTEGER;
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS deducted_free INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS deducted_paid INTEGER NOT NULL DEFAULT 0;
+    `);
     await client.query("COMMIT");
   } catch (e) {
     await client.query("ROLLBACK").catch(() => {});
@@ -214,28 +239,63 @@ export async function GET(request: Request): Promise<Response> {
   if (!key || key.length > 200) {
     return new Response("Not found", { status: 404 });
   }
-  let rows: MediaRow[];
+  let row: MediaRow | undefined;
   try {
-    rows = await query<MediaRow>(
+    const media = await query<MediaRow>(
       "SELECT content_type, data FROM job_media WHERE key = $1 LIMIT 1",
       [key],
     );
+    row = media[0];
+    if (!row) {
+      // Finished MP4s live in job_videos (same capability-URL model).
+      const videos = await query<MediaRow>(
+        "SELECT content_type, data FROM job_videos WHERE key = $1 LIMIT 1",
+        [key],
+      );
+      row = videos[0];
+    }
   } catch (e) {
     console.error("media lookup error", e);
     return new Response("Media unavailable", { status: 500 });
   }
-  const row = rows[0];
   if (!row) return new Response("Not found", { status: 404 });
-  return new Response(new Uint8Array(row.data), {
+  const data = new Uint8Array(row.data);
+  const headers: Record<string, string> = {
+    "content-type": row.content_type,
+    "accept-ranges": "bytes",
+    // Capability URL for one user's media: cache privately, never let
+    // the bytes be sniffed or executed as a document.
+    "cache-control": "private, max-age=86400",
+    "x-content-type-options": "nosniff",
+    "content-security-policy": "sandbox",
+  };
+  // Range support so a <video> element can seek through a finished MP4
+  // (browsers request bytes=… for that); a plain full response is still
+  // returned when no Range header is sent.
+  const range = request.headers.get("range");
+  if (range) {
+    const m = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
+    if (m) {
+      const total = data.length;
+      let start = m[1] ? parseInt(m[1], 10) : 0;
+      let end = m[2] ? parseInt(m[2], 10) : total - 1;
+      if (Number.isNaN(start)) start = 0;
+      if (Number.isNaN(end) || end >= total) end = total - 1;
+      if (start <= end && start < total) {
+        const chunk = data.slice(start, end + 1);
+        return new Response(chunk, {
+          status: 206,
+          headers: {
+            ...headers,
+            "content-length": String(chunk.length),
+            "content-range": `bytes ${start}-${end}/${total}`,
+          },
+        });
+      }
+    }
+  }
+  return new Response(data, {
     status: 200,
-    headers: {
-      "content-type": row.content_type,
-      "content-length": String(row.data.length),
-      // Capability URL for one user's image: cache privately, never let
-      // the bytes be sniffed or executed as a document.
-      "cache-control": "private, max-age=86400",
-      "x-content-type-options": "nosniff",
-      "content-security-policy": "sandbox",
-    },
+    headers: { ...headers, "content-length": String(data.length) },
   });
 }

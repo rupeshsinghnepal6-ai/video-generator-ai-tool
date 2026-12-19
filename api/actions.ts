@@ -16,10 +16,13 @@
 // Google sign-in) and db/postgres.sql (the Postgres DDL).
 //
 // Environment variables (set in the Vercel project, never in code):
-// - DATABASE_URL     Postgres connection string (required on Vercel).
-// - GOOGLE_CLIENT_ID Google OAuth web client ID for Continue with Google.
-//                    The live site origin must also be listed under
-//                    Authorized JavaScript origins in Google Cloud.
+// - DATABASE_URL       Postgres connection string (required on Vercel).
+// - GOOGLE_CLIENT_ID   Google OAuth web client ID for Continue with Google.
+//                      The live site origin must also be listed under
+//                      Authorized JavaScript origins in Google Cloud.
+// - META_MODEL_API_KEY Muse Video 2 API key (api.meta.ai). Required for
+//                      video generation; without it generateClip reports
+//                      "not connected yet" and charges no credits.
 // See DEPLOY-VERCEL.md for the full checklist.
 
 import { z } from "zod";
@@ -306,6 +309,13 @@ CREATE TABLE IF NOT EXISTS jobs (
   reference_url TEXT,
   scenes TEXT,
   error TEXT,
+  meta_video_id TEXT,
+  meta_status TEXT,
+  video_url TEXT,
+  video_blob_key TEXT,
+  progress INTEGER,
+  deducted_free INTEGER NOT NULL DEFAULT 0,
+  deducted_paid INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE TABLE IF NOT EXISTS sessions (
@@ -317,6 +327,13 @@ CREATE TABLE IF NOT EXISTS job_media (
   key TEXT PRIMARY KEY,
   account_id INTEGER NOT NULL REFERENCES accounts(id),
   kind TEXT NOT NULL CHECK (kind IN ('preview', 'reference')),
+  content_type TEXT NOT NULL,
+  data BYTEA NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE TABLE IF NOT EXISTS job_videos (
+  key TEXT PRIMARY KEY,
+  account_id INTEGER NOT NULL REFERENCES accounts(id),
   content_type TEXT NOT NULL,
   data BYTEA NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now()
@@ -334,6 +351,19 @@ async function runMigration(): Promise<void> {
     // through transaction-mode poolers (Supabase port 6543).
     await client.query("SELECT pg_advisory_xact_lock(727271)");
     await client.query(POSTGRES_DDL);
+    // Migrate databases created before the engine was wired: the jobs
+    // columns the async flow needs, and the table finished MP4s live in.
+    // ADD COLUMN IF NOT EXISTS is idempotent, so a fresh database (which
+    // the DDL above already creates with these columns) is unaffected.
+    await client.query(`
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS meta_video_id TEXT;
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS meta_status TEXT;
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS video_url TEXT;
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS video_blob_key TEXT;
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS progress INTEGER;
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS deducted_free INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE jobs ADD COLUMN IF NOT EXISTS deducted_paid INTEGER NOT NULL DEFAULT 0;
+    `);
     await client.query("COMMIT");
   } catch (e) {
     await client.query("ROLLBACK").catch(() => {});
@@ -382,29 +412,37 @@ async function withTransaction<T>(
   }
 }
 
-// ---------- Inlined from api/_preview.ts (deleted) ----------
-// Preview-frame generation on Vercel.
+// ---------- Muse Video 2 engine (Meta Model API) ----------
+// Real video generation on Vercel, via the Meta Model API
+// (api.meta.ai, model muse-video-2.0). The API key lives in the
+// META_MODEL_API_KEY environment variable in Vercel — never in code, and
+// never logged: it is only ever sent as a Bearer token to api.meta.ai.
 //
-// In Muse, generateClip produces a real AI preview frame with
-// ctx.tool.generate_media and marks the clip as queued for the Muse
-// Video 2 engine. That media tool is a Muse platform capability and does
-// not exist in a Vercel Serverless Function, and the Muse Video 2 API
-// (api.meta.ai, muse-video-2.0) has not passed a live test yet — its
-// first test call never reached Meta (network-blocked from the build VM
-// on 2026-12-17), and a render takes minutes, longer than a free-tier
-// function may run, so it needs an async job flow rather than one
-// synchronous call.
-//
-// Until the engine is connected on the live hosting, this throws a clear
-// "not connected yet" error and generateClip charges no credits. That is
-// deliberate: the site never fakes a finished video or a preview frame,
-// and never keeps credits for a generation that did not happen.
-//
-// To connect the real engine later, implement generatePreviewFrame (or
-// replace it with an async Muse Video 2 job + status polling) using the
-// META_MODEL_API_KEY environment variable set in Vercel — never a key in
-// code. The credit deduction/refund flow in api/actions.ts already wraps
-// this call exactly like the Muse runtime does.
+// A render takes 1–4 minutes, longer than a free-tier function may run
+// (60s), so generation is asynchronous:
+// - generateClip creates the Meta job and returns immediately. Credits
+//   are deducted only once the engine has accepted the job.
+// - listJobs checks the Meta job status for any job still processing
+//   (see syncProcessingJobs below). When the engine reports the job
+//   completed, the finished MP4 is obtained — preferably the playable URL
+//   Meta returns, otherwise downloaded and stored — and the job is
+//   completed. When the engine reports failure, the credits are refunded.
+// The site never fakes a finished video or a preview frame.
+
+const META_API_BASE = "https://api.meta.ai";
+const META_MODEL = "muse-video-2.0";
+
+function getMetaApiKey(): string | null {
+  const key = process.env.META_MODEL_API_KEY?.trim() ?? "";
+  return key.length > 0 ? key : null;
+}
+
+/** True once the video engine key is set in Vercel. generateClip checks
+ * this before touching credits, so users get a clear message instead of
+ * a deduction followed by an automatic refund. */
+function isGenerationConnected(): boolean {
+  return getMetaApiKey() !== null;
+}
 
 class GenerationNotConnectedError extends Error {
   constructor() {
@@ -416,21 +454,207 @@ class GenerationNotConnectedError extends Error {
   }
 }
 
-/** False until a real generation engine is wired up above. generateClip
- * checks this before touching credits, so users get a clear message
- * instead of a deduction followed by an automatic refund. */
-function isGenerationConnected(): boolean {
-  return false;
+type MetaJobStatus = "processing" | "completed" | "failed";
+type MetaJob = {
+  videoId: string;
+  status: MetaJobStatus;
+  progress: number | null;
+  videoUrl: string | null;
+};
+
+// One Meta API call. Redirects are refused (redirect: "manual"): the
+// API must answer directly, because a redirect would carry the Bearer
+// key to another host. The key is never written to a log or an error.
+async function metaFetch(
+  path: string,
+  init: { method?: string; body?: unknown; timeoutMs?: number },
+): Promise<Response> {
+  const key = getMetaApiKey();
+  if (!key) throw new GenerationNotConnectedError();
+  return fetch(`${META_API_BASE}${path}`, {
+    method: init.method ?? "GET",
+    headers: {
+      authorization: `Bearer ${key}`,
+      ...(init.body !== undefined ? { "content-type": "application/json" } : {}),
+    },
+    body: init.body !== undefined ? JSON.stringify(init.body) : undefined,
+    redirect: "manual",
+    signal: AbortSignal.timeout(init.timeoutMs ?? 15000),
+  });
 }
 
-type PreviewFrame = { bytes: Uint8Array; contentType: string };
+// Reads a Meta error body into a short, user-readable message. Meta's
+// own detail is only used when it is a short plain string; anything else
+// becomes a generic message so no raw API payload ever reaches the user.
+async function metaErrorMessage(res: Response): Promise<string> {
+  let detail = "";
+  try {
+    const body = (await res.json()) as Record<string, unknown>;
+    const err = body.error as Record<string, unknown> | string | undefined;
+    if (typeof err === "string") detail = err;
+    else if (err && typeof err.message === "string") detail = err.message;
+    else if (typeof body.message === "string") detail = body.message;
+  } catch {
+    // Unreadable body: fall through to the status-based message.
+  }
+  if (res.status === 401 || res.status === 403) {
+    return "The video engine rejected the site's key. The site owner needs to check the META_MODEL_API_KEY in Vercel.";
+  }
+  if (res.status === 429) {
+    return "The video engine is busy right now. Please try again in a minute.";
+  }
+  if (detail && detail.length <= 200 && !detail.includes("\n")) {
+    return `Video generation failed: ${detail}`;
+  }
+  return `Video generation failed (engine error ${res.status}). Please try again.`;
+}
 
-async function generatePreviewFrame(_args: {
+function rejectRedirect(res: Response): void {
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error("The video engine redirected the request. Please try again.");
+  }
+}
+
+// Creates a real render job on the Meta API and returns its video/job
+// ID. Fast (the render itself runs on Meta's side) — this is what lets
+// generateClip return immediately instead of waiting minutes.
+async function createMetaVideoJob(args: {
   prompt: string;
-  style: string;
+  durationSec: number;
   aspect: string;
-}): Promise<PreviewFrame> {
-  throw new GenerationNotConnectedError();
+}): Promise<string> {
+  let res: Response;
+  try {
+    res = await metaFetch("/v1/videos", {
+      method: "POST",
+      body: {
+        model: META_MODEL,
+        prompt: args.prompt,
+        duration: args.durationSec,
+        ratio: args.aspect,
+        resolution: "720p",
+      },
+      timeoutMs: 30000,
+    });
+  } catch (e) {
+    if (e instanceof GenerationNotConnectedError) throw e;
+    throw new Error("Could not reach the video engine. Check your connection and try again.");
+  }
+  rejectRedirect(res);
+  if (!res.ok) throw new Error(await metaErrorMessage(res));
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    throw new Error("The video engine returned an unreadable response. Please try again.");
+  }
+  const obj = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  const data = (obj.data && typeof obj.data === "object" ? obj.data : {}) as Record<string, unknown>;
+  const id = [obj.id, obj.video_id, data.id, data.video_id].find(
+    (v): v is string => typeof v === "string" && v.length > 0,
+  );
+  if (!id) throw new Error("The video engine did not return a job ID. Please try again.");
+  return id;
+}
+
+// Looks for a directly playable MP4 URL in a Meta job response, under
+// the field names the API is known to use. Returns null when there is
+// none — then the MP4 is downloaded with the key instead.
+function findMetaVideoUrl(...objs: Record<string, unknown>[]): string | null {
+  const keys = ["url", "video_url", "download_url", "content_url", "mp4_url", "output_url"];
+  for (const obj of objs) {
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === "string" && v.startsWith("https://")) return v;
+    }
+    const nested = [obj.video, obj.output].find(
+      (n): n is Record<string, unknown> => typeof n === "object" && n !== null,
+    );
+    if (nested) {
+      for (const k of keys) {
+        const v = nested[k];
+        if (typeof v === "string" && v.startsWith("https://")) return v;
+      }
+    }
+  }
+  return null;
+}
+
+// Checks one Meta job. Any non-terminal state (queued, processing, …)
+// is "processing"; only "completed" and the failure states are terminal.
+// A network error throws so the caller can leave the job processing and
+// retry on the next status check.
+async function getMetaVideoJob(videoId: string): Promise<MetaJob> {
+  let res: Response;
+  try {
+    res = await metaFetch(`/v1/videos/${encodeURIComponent(videoId)}`, { timeoutMs: 10000 });
+  } catch {
+    throw new Error("Could not reach the video engine to check the video status.");
+  }
+  rejectRedirect(res);
+  if (!res.ok) throw new Error(await metaErrorMessage(res));
+  let body: unknown;
+  try {
+    body = await res.json();
+  } catch {
+    throw new Error("The video engine returned an unreadable status.");
+  }
+  const obj = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
+  const data = (obj.data && typeof obj.data === "object" ? obj.data : obj) as Record<string, unknown>;
+  const rawStatus =
+    (typeof data.status === "string" ? data.status : typeof obj.status === "string" ? obj.status : "").toLowerCase();
+  let status: MetaJobStatus;
+  if (rawStatus === "completed") status = "completed";
+  else if (
+    rawStatus === "failed" ||
+    rawStatus === "error" ||
+    rawStatus === "cancelled" ||
+    rawStatus === "canceled"
+  ) {
+    status = "failed";
+  } else {
+    status = "processing";
+  }
+  const progressRaw = data.progress ?? obj.progress;
+  const progress =
+    typeof progressRaw === "number" && Number.isFinite(progressRaw)
+      ? Math.max(0, Math.min(100, Math.round(progressRaw)))
+      : null;
+  return { videoId, status, progress, videoUrl: findMetaVideoUrl(obj, data) };
+}
+
+// Downloads a finished MP4 from the engine. Only used when the job
+// response carries no directly playable URL — the bytes are then stored
+// (see storeVideoBytes) and served from this site instead.
+async function downloadMetaVideo(videoId: string): Promise<Uint8Array> {
+  let res: Response;
+  try {
+    res = await metaFetch(`/v1/videos/${encodeURIComponent(videoId)}/content`, { timeoutMs: 45000 });
+  } catch {
+    throw new Error("Could not download the finished video from the engine.");
+  }
+  rejectRedirect(res);
+  if (!res.ok) throw new Error(await metaErrorMessage(res));
+  const buf = await res.arrayBuffer();
+  if (buf.byteLength === 0) throw new Error("The engine returned an empty video file.");
+  return new Uint8Array(buf);
+}
+
+// The user's prompt, with the chosen style and in-video language folded
+// in as short hints so the render matches what the form asked for. The
+// user's own words always come first and are never rewritten.
+function buildMetaPrompt(prompt: string, style: string, language: string): string {
+  const parts = [prompt.trim()];
+  if (style.trim()) parts.push(`Style: ${style.trim()}.`);
+  const lang = language.trim();
+  if (lang && lang !== "English") {
+    parts.push(
+      lang === "No speech / music only"
+        ? "No spoken dialogue; music only."
+        : `Spoken language: ${lang}.`,
+    );
+  }
+  return parts.join(" ");
 }
 
 const GOOGLE_CLIENT_ID_KEY = "google_client_id";
@@ -463,6 +687,13 @@ type JobRow = {
   reference_blob_key: string | null;
   reference_url: string | null;
   error: string | null;
+  meta_video_id: string | null;
+  meta_status: string | null;
+  video_url: string | null;
+  video_blob_key: string | null;
+  progress: number | null;
+  deducted_free: number;
+  deducted_paid: number;
   created_at: Date | string;
 };
 
@@ -494,6 +725,12 @@ function toJob(row: JobRow) {
     status: row.status,
     previewUrl: mediaUrl(row.preview_blob_key, row.preview_url),
     referenceUrl: mediaUrl(row.reference_blob_key, row.reference_url),
+    // Finished MP4, once the engine reports the job completed: either
+    // the playable URL Meta returned, or this site's media URL for the
+    // downloaded bytes (see syncProcessingJobs). Null while rendering.
+    videoUrl: row.video_url ?? mediaUrl(row.video_blob_key, null),
+    metaStatus: row.meta_status,
+    progress: row.progress,
     error: row.error,
     createdAt: row.created_at instanceof Date
       ? row.created_at.toISOString()
@@ -610,6 +847,43 @@ async function storeMedia(
   return key;
 }
 
+// Finished MP4 bytes, stored in Postgres (job_videos) and served by
+// api/media.ts under an unguessable key — the same capability-URL model
+// as the preview images. Used only when the engine's job response
+// carries no directly playable URL for the finished video.
+async function storeVideoBytes(accountId: number, bytes: Uint8Array): Promise<string> {
+  const key = `${crypto.randomUUID()}.${crypto.randomUUID()}`;
+  await query(
+    "INSERT INTO job_videos (key, account_id, content_type, data) VALUES ($1, $2, 'video/mp4', $3)",
+    [key, accountId, Buffer.from(bytes)],
+  );
+  return key;
+}
+
+// Returns exactly what was deducted for a job (free first, then paid),
+// so a refund never converts paid credits into free ones. The split is
+// recorded on the job row at deduction time (deducted_free /
+// deducted_paid); jobs created before that was recorded refund their
+// full cost as free credits, which is what they were in practice.
+async function refundCredits(
+  client: PoolClient,
+  job: JobRow,
+  note: string,
+): Promise<void> {
+  const free = job.deducted_free ?? 0;
+  const paid = job.deducted_paid ?? 0;
+  const total = free + paid;
+  if (total <= 0) return;
+  await client.query(
+    "UPDATE accounts SET free_credits = free_credits + $1::int, paid_credits = paid_credits + $2::int WHERE id = $3",
+    [free, paid, job.account_id],
+  );
+  await client.query(
+    "INSERT INTO ledger (account_id, kind, credits, note) VALUES ($1, 'refund', $2, $3)",
+    [job.account_id, total, note],
+  );
+}
+
 // ---------- Actions ----------
 
 async function signInWithGoogle(args: Args<"signInWithGoogle">) {
@@ -711,16 +985,46 @@ async function generateClip(args: Args<"generateClip">) {
     );
   }
   // No engine connected yet: say so before touching credits, rather than
-  // deducting and refunding on every attempt. See the inlined preview
-  // section above.
+  // deducting and refunding on every attempt.
   if (!isGenerationConnected()) {
     throw new GenerationNotConnectedError();
   }
 
-  // Deduct first, refund automatically if generation fails. The account
-  // row is locked and the balance re-checked inside the transaction so
-  // concurrent generations cannot overspend.
-  const { afterSpend, deductedFree, deductedPaid } = await withTransaction(async (client) => {
+  // Create the Meta job FIRST. Credits are deducted only once the engine
+  // has accepted the job, so a failed creation costs nothing and leaves
+  // no orphan deduction. The render itself runs on Meta's side and takes
+  // minutes — this call returns as soon as the job exists.
+  const metaVideoId = await createMetaVideoJob({
+    prompt: buildMetaPrompt(args.prompt, args.style, args.language),
+    durationSec: args.durationSec,
+    aspect: args.aspect,
+  });
+
+  // Reference image, stored as owned bytes in Postgres (api/media.ts
+  // serves it back under an unguessable key). Best-effort: a failed
+  // store must not fail the generation. (The Meta API takes no reference
+  // image bytes in its job call, so the image is kept with the job for
+  // the library and is not sent to the engine.)
+  let referenceBlobKey: string | null = null;
+  if (args.referenceImage) {
+    try {
+      const bytes = Buffer.from(args.referenceImage.dataBase64, "base64");
+      referenceBlobKey = await storeMedia(
+        account.id, "reference", bytes, args.referenceImage.mimeType || "image/jpeg",
+      );
+    } catch {
+      referenceBlobKey = null;
+    }
+  }
+
+  // Deduct and record the job in one transaction, so a deduction can
+  // never exist without its job row (and vice versa). The account row is
+  // locked and the balance re-checked inside the transaction so
+  // concurrent generations cannot overspend. The job is recorded as
+  // queued (status preview_ready, the client-visible "queued" state)
+  // with the Meta job attached; listJobs checks the engine and completes
+  // or refunds it (see syncProcessingJobs).
+  const { job, afterSpend } = await withTransaction(async (client) => {
     const locked = await client.query<AccountRow>(
       "SELECT * FROM accounts WHERE id = $1 FOR UPDATE",
       [account.id],
@@ -742,67 +1046,83 @@ async function generateClip(args: Args<"generateClip">) {
       "INSERT INTO ledger (account_id, kind, credits, note) VALUES ($1, 'spend', $2, $3)",
       [account.id, -cost, `Clip — ${args.durationSec}s at ${CREDITS_PER_SECOND} credits/sec`],
     );
-    const row = updated.rows[0];
-    if (!row) throw new Error("Could not deduct credits. Try again.");
-    return { afterSpend: row, deductedFree: free, deductedPaid: paid };
+    const spent = updated.rows[0];
+    if (!spent) throw new Error("Could not deduct credits. Try again.");
+    const inserted = await client.query<JobRow>(
+      `INSERT INTO jobs
+         (account_id, kind, prompt, duration_sec, language, aspect, style,
+          cost_credits, status, preview_blob_key, preview_url,
+          reference_blob_key, reference_url, scenes, error,
+          meta_video_id, meta_status, progress, deducted_free, deducted_paid)
+       VALUES ($1, 'clip', $2, $3, $4, $5, $6, $7, 'preview_ready', NULL, NULL,
+          $8, NULL, NULL, NULL, $9, 'processing', 0, $10, $11)
+       RETURNING *`,
+      [
+        account.id, args.prompt, args.durationSec, args.language, args.aspect,
+        args.style, cost, referenceBlobKey, metaVideoId, free, paid,
+      ],
+    );
+    const created = inserted.rows[0];
+    if (!created) throw new Error("Generation started but the job could not be saved.");
+    return { job: created, afterSpend: spent };
   });
+  return { job: toJob(job), account: toAccount(afterSpend) };
+}
 
-  // Reference image, stored as owned bytes in Postgres (api/media.ts
-  // serves it back under an unguessable key).
-  let referenceBlobKey: string | null = null;
-  if (args.referenceImage) {
-    try {
-      const bytes = Buffer.from(args.referenceImage.dataBase64, "base64");
-      referenceBlobKey = await storeMedia(
-        account.id, "reference", bytes, args.referenceImage.mimeType || "image/jpeg",
-      );
-    } catch {
-      referenceBlobKey = null;
-    }
-  }
-
-  let previewBlobKey: string | null = null;
-  let error: string | null = null;
-  try {
-    const frame = await generatePreviewFrame({
-      prompt: args.prompt, style: args.style, aspect: args.aspect,
-    });
-    previewBlobKey = await storeMedia(account.id, "preview", frame.bytes, frame.contentType);
-  } catch (e) {
-    error = e instanceof Error ? e.message : "Preview generation failed.";
-  }
-
-  let finalAccount = afterSpend;
-  if (error) {
-    finalAccount = await withTransaction(async (client) => {
-      const refunded = await client.query<AccountRow>(
-        "UPDATE accounts SET free_credits = free_credits + $1::int, paid_credits = paid_credits + $2::int WHERE id = $3 RETURNING *",
-        [deductedFree, deductedPaid, account.id],
-      );
-      await client.query(
-        "INSERT INTO ledger (account_id, kind, credits, note) VALUES ($1, 'refund', $2, $3)",
-        [account.id, cost, "Automatic refund — generation failed, credits returned"],
-      );
-      return refunded.rows[0] ?? afterSpend;
-    });
-  }
-
-  const inserted = await query<JobRow>(
-    `INSERT INTO jobs
-       (account_id, kind, prompt, duration_sec, language, aspect, style,
-        cost_credits, status, preview_blob_key, preview_url,
-        reference_blob_key, reference_url, scenes, error)
-     VALUES ($1, 'clip', $2, $3, $4, $5, $6, $7, $8, $9, NULL, $10, NULL, NULL, $11)
-     RETURNING *`,
-    [
-      account.id, args.prompt, args.durationSec, args.language, args.aspect,
-      args.style, cost, error ? "failed_refunded" : "preview_ready",
-      previewBlobKey, referenceBlobKey, error,
-    ],
+// Checks every still-rendering job for one account against the engine
+// and moves it forward: completed jobs get their finished video,
+// failed jobs are refunded, and in-progress jobs get their progress
+// updated. Best-effort by design — a failed check (engine unreachable,
+// slow download, …) leaves the job processing so the next listJobs call
+// retries it, and never fails the library listing itself.
+async function syncProcessingJobs(accountId: number, rows: JobRow[]): Promise<void> {
+  if (!isGenerationConnected()) return;
+  const processing = rows.filter((r) => r.meta_status === "processing" && r.meta_video_id);
+  if (processing.length === 0) return;
+  await Promise.allSettled(
+    processing.slice(0, 10).map(async (job) => {
+      const metaVideoId = job.meta_video_id as string;
+      let meta: MetaJob;
+      try {
+        meta = await getMetaVideoJob(metaVideoId);
+      } catch {
+        return;
+      }
+      if (meta.status === "processing") {
+        if (meta.progress !== null && meta.progress !== job.progress) {
+          await query("UPDATE jobs SET progress = $1 WHERE id = $2", [meta.progress, job.id]).catch(() => {});
+        }
+        return;
+      }
+      if (meta.status === "failed") {
+        await withTransaction(async (client) => {
+          await refundCredits(client, job, "Automatic refund — video generation failed, credits returned");
+          await client.query(
+            "UPDATE jobs SET status = 'failed_refunded', meta_status = 'failed', error = $1 WHERE id = $2",
+            ["The video engine could not render this clip. Your credits were refunded automatically.", job.id],
+          );
+        }).catch(() => {});
+        return;
+      }
+      // Completed: obtain the finished video. Prefer a playable URL the
+      // engine returned; otherwise download the MP4 and store it here.
+      let videoUrl: string | null = meta.videoUrl;
+      let videoBlobKey: string | null = null;
+      if (!videoUrl) {
+        try {
+          const bytes = await downloadMetaVideo(metaVideoId);
+          videoBlobKey = await storeVideoBytes(accountId, bytes);
+          videoUrl = `/api/media?key=${encodeURIComponent(videoBlobKey)}`;
+        } catch {
+          return;
+        }
+      }
+      await query(
+        "UPDATE jobs SET meta_status = 'completed', video_url = $1, video_blob_key = $2, progress = 100 WHERE id = $3",
+        [videoUrl, videoBlobKey, job.id],
+      ).catch(() => {});
+    }),
   );
-  const job = inserted[0];
-  if (!job) throw new Error("Generation finished but the job could not be saved.");
-  return { job: toJob(job), account: toAccount(finalAccount) };
 }
 
 const handlers: { [N in ActionName]: (args: Args<N>) => Promise<unknown> } = {
@@ -846,7 +1166,15 @@ const handlers: { [N in ActionName]: (args: Args<N>) => Promise<unknown> } = {
       "SELECT * FROM jobs WHERE account_id = $1 AND kind = 'clip' ORDER BY id DESC LIMIT 50",
       [account.id],
     );
-    return { jobs: rows.map(toJob) };
+    // Refresh any still-rendering jobs against the engine before
+    // returning, so My Videos shows the finished video as soon as the
+    // engine reports it. Best-effort: a failed check never fails the list.
+    await syncProcessingJobs(account.id, rows).catch(() => {});
+    const refreshed = await query<JobRow>(
+      "SELECT * FROM jobs WHERE account_id = $1 AND kind = 'clip' ORDER BY id DESC LIMIT 50",
+      [account.id],
+    );
+    return { jobs: refreshed.map(toJob) };
   },
 
   async enhancePrompt() {
@@ -872,6 +1200,9 @@ const handlers: { [N in ActionName]: (args: Args<N>) => Promise<unknown> } = {
     if (keys.length > 0) {
       const placeholders = keys.map((_, i) => `$${i + 1}`).join(", ");
       await query(`DELETE FROM job_media WHERE key IN (${placeholders})`, keys);
+    }
+    if (job.video_blob_key) {
+      await query("DELETE FROM job_videos WHERE key = $1", [job.video_blob_key]).catch(() => {});
     }
     return { ok: true };
   },
