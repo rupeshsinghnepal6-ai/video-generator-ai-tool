@@ -20,9 +20,11 @@
 // - GOOGLE_CLIENT_ID   Google OAuth web client ID for Continue with Google.
 //                      The live site origin must also be listed under
 //                      Authorized JavaScript origins in Google Cloud.
-// - META_MODEL_API_KEY Muse Video 2 API key (api.meta.ai). Required for
-//                      video generation; without it generateClip reports
-//                      "not connected yet" and charges no credits.
+// - META_MODEL_API_KEY Muse Video 2 API key (api.meta.ai). No longer
+//                      used for new generations: videos are now made
+//                      manually by Rowan (see generateClip), so the
+//                      site costs $0 in engine fees. The variable is
+//                      left in place for any legacy Meta jobs.
 // See DEPLOY-VERCEL.md for the full checklist.
 
 import { z } from "zod";
@@ -412,22 +414,23 @@ async function withTransaction<T>(
   }
 }
 
-// ---------- Muse Video 2 engine (Meta Model API) ----------
-// Real video generation on Vercel, via the Meta Model API
-// (api.meta.ai, model muse-video-2.0). The API key lives in the
-// META_MODEL_API_KEY environment variable in Vercel — never in code, and
-// never logged: it is only ever sent as a Bearer token to api.meta.ai.
+// ---------- Video fulfillment: manual (Rowan) + legacy Meta engine ----------
+// New generations are made MANUALLY by Rowan (the owner's agent), not by
+// the Meta Muse Video 2 engine — the owner cannot pay the engine's
+// $0.08/sec cost, so the site now costs $0 in engine fees. generateClip
+// queues the job (meta_status 'queued_manual') and returns immediately;
+// Rowan picks it up, makes the video, and completes it by setting
+// meta_status 'completed' with the finished MP4 (see storeVideoBytes).
+// Credits are still deducted at queue time so the 1,000-credit balance
+// stays the usage limit and users cannot spam unlimited videos.
 //
-// A render takes 1–4 minutes, longer than a free-tier function may run
-// (60s), so generation is asynchronous:
-// - generateClip creates the Meta job and returns immediately. Credits
-//   are deducted only once the engine has accepted the job.
-// - listJobs checks the Meta job status for any job still processing
-//   (see syncProcessingJobs below). When the engine reports the job
-//   completed, the finished MP4 is obtained — preferably the playable URL
-//   Meta returns, otherwise downloaded and stored — and the job is
-//   completed. When the engine reports failure, the credits are refunded.
-// The site never fakes a finished video or a preview frame.
+// The Meta Model API helpers below (metaFetch, createMetaVideoJob,
+// getMetaVideoJob, downloadMetaVideo, buildMetaPrompt) are kept for
+// legacy jobs that were created against Meta before the switch —
+// syncProcessingJobs still checks those (meta_status 'processing' with
+// a meta_video_id). They are NOT called for new manual jobs, and
+// generateClip makes zero Meta API calls. The META_MODEL_API_KEY
+// environment variable is left in place; it is never logged.
 
 const META_API_BASE = "https://api.meta.ai";
 const META_MODEL = "muse-video-2.0";
@@ -437,11 +440,11 @@ function getMetaApiKey(): string | null {
   return key.length > 0 ? key : null;
 }
 
-/** True once the video engine key is set in Vercel. generateClip checks
- * this before touching credits, so users get a clear message instead of
- * a deduction followed by an automatic refund. */
+/** True: video creation is always available now, because Rowan makes
+ * each video manually — it no longer depends on the Meta API key being
+ * set in Vercel. The health check reports this as generationConnected. */
 function isGenerationConnected(): boolean {
-  return getMetaApiKey() !== null;
+  return true;
 }
 
 class GenerationNotConnectedError extends Error {
@@ -725,11 +728,18 @@ function toJob(row: JobRow) {
     status: row.status,
     previewUrl: mediaUrl(row.preview_blob_key, row.preview_url),
     referenceUrl: mediaUrl(row.reference_blob_key, row.reference_url),
-    // Finished MP4, once the engine reports the job completed: either
-    // the playable URL Meta returned, or this site's media URL for the
-    // downloaded bytes (see syncProcessingJobs). Null while rendering.
+    // Finished MP4, once the job is completed: either the playable URL
+    // stored with the job, or this site's media URL for the stored
+    // bytes (see syncProcessingJobs / storeVideoBytes). Null while the
+    // video is being made.
     videoUrl: row.video_url ?? mediaUrl(row.video_blob_key, null),
-    metaStatus: row.meta_status,
+    // Manually queued jobs (meta_status 'queued_manual', made by Rowan)
+    // are reported as 'processing' so the client shows them as rendering
+    // (RENDERING · 0% with a progress bar) and keeps polling until the
+    // finished video appears — the client only treats 'processing' as
+    // in-progress. The database keeps the distinct 'queued_manual'
+    // value so the fulfillment monitor can find these jobs.
+    metaStatus: row.meta_status === "queued_manual" ? "processing" : row.meta_status,
     progress: row.progress,
     error: row.error,
     createdAt: row.created_at instanceof Date
@@ -984,27 +994,15 @@ async function generateClip(args: Args<"generateClip">) {
       `Not enough credits: this ${args.durationSec}s clip costs ${cost} credits and you have ${(account.free_credits + account.paid_credits).toLocaleString()}. Shorten the clip to use fewer credits.`,
     );
   }
-  // No engine connected yet: say so before touching credits, rather than
-  // deducting and refunding on every attempt.
-  if (!isGenerationConnected()) {
-    throw new GenerationNotConnectedError();
-  }
-
-  // Create the Meta job FIRST. Credits are deducted only once the engine
-  // has accepted the job, so a failed creation costs nothing and leaves
-  // no orphan deduction. The render itself runs on Meta's side and takes
-  // minutes — this call returns as soon as the job exists.
-  const metaVideoId = await createMetaVideoJob({
-    prompt: buildMetaPrompt(args.prompt, args.style, args.language),
-    durationSec: args.durationSec,
-    aspect: args.aspect,
-  });
+  // Manual fulfillment: no engine call is made here (the owner pays $0
+  // in engine fees). The job is queued below for Rowan to make; credits
+  // are deducted at queue time so the balance stays the usage limit.
 
   // Reference image, stored as owned bytes in Postgres (api/media.ts
   // serves it back under an unguessable key). Best-effort: a failed
-  // store must not fail the generation. (The Meta API takes no reference
-  // image bytes in its job call, so the image is kept with the job for
-  // the library and is not sent to the engine.)
+  // store must not fail the generation. The image is kept with the job
+  // for the library and for Rowan to use when making the video; it is
+  // not sent to any engine.
   let referenceBlobKey: string | null = null;
   if (args.referenceImage) {
     try {
@@ -1021,9 +1019,11 @@ async function generateClip(args: Args<"generateClip">) {
   // never exist without its job row (and vice versa). The account row is
   // locked and the balance re-checked inside the transaction so
   // concurrent generations cannot overspend. The job is recorded as
-  // queued (status preview_ready, the client-visible "queued" state)
-  // with the Meta job attached; listJobs checks the engine and completes
-  // or refunds it (see syncProcessingJobs).
+  // queued for manual creation (status preview_ready, meta_status
+  // 'queued_manual', meta_video_id NULL, progress 0); Rowan picks it
+  // up and completes it with the finished video. syncProcessingJobs
+  // leaves queued_manual jobs alone (it only touches Meta jobs with
+  // meta_status 'processing' and a meta_video_id).
   const { job, afterSpend } = await withTransaction(async (client) => {
     const locked = await client.query<AccountRow>(
       "SELECT * FROM accounts WHERE id = $1 FOR UPDATE",
@@ -1055,15 +1055,15 @@ async function generateClip(args: Args<"generateClip">) {
           reference_blob_key, reference_url, scenes, error,
           meta_video_id, meta_status, progress, deducted_free, deducted_paid)
        VALUES ($1, 'clip', $2, $3, $4, $5, $6, $7, 'preview_ready', NULL, NULL,
-          $8, NULL, NULL, NULL, $9, 'processing', 0, $10, $11)
+          $8, NULL, NULL, NULL, NULL, 'queued_manual', 0, $9, $10)
        RETURNING *`,
       [
         account.id, args.prompt, args.durationSec, args.language, args.aspect,
-        args.style, cost, referenceBlobKey, metaVideoId, free, paid,
+        args.style, cost, referenceBlobKey, free, paid,
       ],
     );
     const created = inserted.rows[0];
-    if (!created) throw new Error("Generation started but the job could not be saved.");
+    if (!created) throw new Error("Your video was queued but the job could not be saved.");
     return { job: created, afterSpend: spent };
   });
   return { job: toJob(job), account: toAccount(afterSpend) };
